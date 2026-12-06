@@ -1,7 +1,7 @@
 name: edari_emp
 description: Edari — تطبيق موظفي تجهيز الطلبات
 publish_to: 'none'
-version: 3.9.0+24
+version: 3.9.1+25
 
 environment:
   sdk: ^3.11.0
