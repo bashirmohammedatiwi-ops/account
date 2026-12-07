@@ -58,21 +58,64 @@ function yearScopeFromRef(ref) {
   return match ? match[1] : '';
 }
 
-/**
- * هل الفاتورة تخص حساب الكشف (نفسه أو أحد فروعه)؟
- * أرقام الفواتير وتسلسلاتها تتكرر بين السنوات والزبائن — هذا يمنع فتح فاتورة زبون آخر.
- */
-function invoiceBelongsToAccount(invoiceRow, accSeq) {
-  const acc = normalizeAccSeq(accSeq);
-  if (!acc) return true;
-  let cur = normalizeAccSeq(invoiceRow?.acc_seq);
-  if (!cur) return true;
+function accountIsWithin(childSeq, ancestorSeq) {
+  const acc = normalizeAccSeq(ancestorSeq);
+  let cur = normalizeAccSeq(childSeq);
+  if (!acc || !cur) return false;
   const parentStmt = db.prepare('SELECT master_seq FROM accounts WHERE seq = ?');
   for (let depth = 0; depth < 12 && cur; depth += 1) {
     if (cur === acc) return true;
     cur = normalizeAccSeq(parentStmt.get(cur)?.master_seq);
   }
   return false;
+}
+
+/** ملكية حسب حقل Two في رأس الفاتورة فقط. */
+function invoiceHeaderBelongsToAccount(invoiceRow, accSeq) {
+  const acc = normalizeAccSeq(accSeq);
+  if (!acc) return true;
+  const cur = normalizeAccSeq(invoiceRow?.acc_seq);
+  if (!cur) return true;
+  return accountIsWithin(cur, acc);
+}
+
+/** حسابات الكشف التي ترتبط حركاتها بهذه الفاتورة (BillSeq في File12n). */
+function journalAccountsForInvoice(invoiceRow) {
+  const seq = String(invoiceRow?.seq ?? '').trim();
+  if (!seq) return [];
+  const scope = yearScopeFromRef(seq);
+  const rows = scope
+    ? db.prepare(`
+        SELECT acc_seq, bill_num, exp1 FROM journal
+        WHERE bill_seq = ? OR (bill_seq = ? AND seq LIKE ?)
+      `).all(seq, pySeqSuffix(seq), `${scope}:%`)
+    : db.prepare(`
+        SELECT acc_seq, bill_num, exp1 FROM journal
+        WHERE bill_seq = ? AND IFNULL(seq, '') NOT LIKE 'PY%'
+      `).all(seq);
+  const invNum = normalizeBillNum(invoiceRow?.num);
+  const out = new Set();
+  for (const r of rows) {
+    // قيد سند/دفعة بتسلسل مصادف لا يثبت ملكية الفاتورة — نشترط تطابق الرقم وغياب نص السند.
+    const rowNum = normalizeBillNum(r.bill_num);
+    if (!rowNum || !invNum || rowNum !== invNum) continue;
+    const text = String(r.exp1 || '');
+    if (/(?:سند|تسديد|دفعة|مطابقة|تصفير|ترصيد)/i.test(text) && !/(?:فات|مبيع|مردود|مرتجع)/i.test(text)) continue;
+    const acc = normalizeAccSeq(r.acc_seq);
+    if (acc) out.add(acc);
+  }
+  return [...out];
+}
+
+/**
+ * هل الفاتورة تخص حساب الكشف (نفسه أو أحد فروعه)؟
+ * أرقام الفواتير وتسلسلاتها تتكرر بين السنوات والزبائن — هذا يمنع فتح فاتورة زبون آخر.
+ * المرجع: حقل Two في رأس الفاتورة، أو قيد في كشف الحساب نفسه مربوط بتسلسل الفاتورة
+ * (فواتير المردود والفواتير المعدّلة قد يكون Two فيها حساباً آخر بينما القيد على الزبون).
+ */
+function invoiceBelongsToAccount(invoiceRow, accSeq) {
+  if (invoiceHeaderBelongsToAccount(invoiceRow, accSeq)) return true;
+  return journalAccountsForInvoice(invoiceRow).some((jAcc) => accountIsWithin(jAcc, accSeq));
 }
 
 /** كل الصفوف المحتملة لمرجع تسلسلي، بالترتيب: المطابق تماماً أولاً ثم صيغة «سنة+رقم» القديمة. */
@@ -181,24 +224,42 @@ function normalizeAccSeq(value) {
   return seq && seq !== '0' ? seq : '';
 }
 
-function lookupBillSeqByNum(billNum, accSeq, scopePrefix = '') {
-  const num = normalizeBillNum(billNum);
-  if (!num) return '';
+/**
+ * ترتيب حسب النوع: فاتورة البيع والمردود قد يحملان الرقم نفسه في الإداري.
+ * prefer = 'return' لحركات الدائن (مردود)، 'sale' لحركات المدين.
+ */
+function kindOrderSql(prefer) {
+  if (prefer === 'return') return `ORDER BY CASE WHEN CAST(kind AS INTEGER) IN (2, 5) THEN 0 ELSE 1 END, seq`;
+  if (prefer === 'sale') return `ORDER BY CASE WHEN CAST(kind AS INTEGER) IN (2, 5) THEN 1 ELSE 0 END, seq`;
+  return 'ORDER BY seq';
+}
+
+function invoiceRowsByNum(num, accSeq, scopePrefix = '', prefer = '') {
   const acc = normalizeAccSeq(accSeq);
   const yearSql = scopePrefix
     ? `seq LIKE ?`
     : `IFNULL(seq, '') NOT LIKE 'PY%'`;
-  const pick = (row) => (row ? String(row.seq) : '');
+  const order = kindOrderSql(prefer);
+  const yearArgs = scopePrefix ? [`${scopePrefix}:%`] : [];
   if (acc) {
-    const scoped = scopePrefix
-      ? db.prepare(`SELECT seq FROM invoices WHERE num = ? AND acc_seq = ? AND ${yearSql} LIMIT 1`).get(num, acc, `${scopePrefix}:%`)
-      : db.prepare(`SELECT seq FROM invoices WHERE num = ? AND acc_seq = ? AND ${yearSql} LIMIT 1`).get(num, acc);
-    if (scoped) return pick(scoped);
+    const scoped = db.prepare(`SELECT * FROM invoices WHERE num = ? AND acc_seq = ? AND ${yearSql} ${order}`)
+      .all(num, acc, ...yearArgs);
+    if (scoped.length) return scoped;
   }
-  const hit = scopePrefix
-    ? db.prepare(`SELECT seq FROM invoices WHERE num = ? AND ${yearSql} LIMIT 1`).get(num, `${scopePrefix}:%`)
-    : db.prepare(`SELECT seq FROM invoices WHERE num = ? AND ${yearSql} LIMIT 1`).get(num);
-  return pick(hit);
+  const any = db.prepare(`SELECT * FROM invoices WHERE num = ? AND ${yearSql} ${order}`).all(num, ...yearArgs);
+  // مع حساب محدد: فقط فواتير الحساب أو فروعه — لا نفتح فاتورة زبون آخر بنفس الرقم.
+  return acc ? any.filter((row) => invoiceBelongsToAccount(row, acc)) : any;
+}
+
+function lookupBillSeqByNum(billNum, accSeq, scopePrefix = '', prefer = '') {
+  const num = normalizeBillNum(billNum);
+  if (!num) return '';
+  const acc = normalizeAccSeq(accSeq);
+  const rows = invoiceRowsByNum(num, acc, scopePrefix, prefer);
+  if (rows.length) return String(rows[0].seq);
+  if (!acc) return '';
+  // سلوك قديم: أول فاتورة بالرقم (يتحقق فتحها لاحقاً من ملكية الحساب).
+  return String(invoiceRowsByNum(num, '', scopePrefix, prefer)[0]?.seq || '');
 }
 
 function isInvoiceMovement(row) {
@@ -230,35 +291,61 @@ function isSalesReturnText(text) {
   return /مردود\s*مبيعات/i.test(s);
 }
 
-function lookupInvoiceKind(billSeq) {
-  const seq = normalizeBillSeq(billSeq);
-  if (!seq) return null;
-  const row = db.prepare('SELECT kind FROM invoices WHERE seq = ?').get(seq);
-  return row?.kind ?? null;
+/**
+ * الفاتورة المرتبطة بحركة الكشف — فقط إن كانت فعلاً فاتورة هذا الحساب.
+ * يمنع تصادم BillSeq لسند مع تسلسل فاتورة لزبون آخر.
+ */
+function linkedInvoiceRow(row) {
+  const billSeq = resolveBillSeq(row);
+  if (!billSeq) return null;
+  const invoice = findInvoiceRowByRef(billSeq);
+  if (!invoice) return null;
+  const rowNum = normalizeBillNum(row.bill_num ?? row.BillNum);
+  const invNum = normalizeBillNum(invoice.num);
+  if (rowNum && invNum && rowNum !== invNum) return null;
+  const acc = normalizeAccSeq(row.acc_seq ?? row.Acc ?? row.accSeq);
+  if (!acc) return invoice;
+  if (invoiceHeaderBelongsToAccount(invoice, acc)) return invoice;
+  // Two مختلف (مردود/معدّلة): نقبل إن طابق رقم القيد رقم الفاتورة.
+  if (rowNum && invNum && rowNum === invNum) return invoice;
+  return null;
 }
 
-/** مردود مبيعات — حركة دائن صريحة فقط (لا سند/خصm/تصفير) */
+function hasReturnWord(text) {
+  return /مردود|مرتجع|ارجاع|إرجاع|راجع/i.test(String(text || ''));
+}
+
+/** مردود مبيعات — حركة دائن بنص المردود، أو مرتبطة بفاتورة نوعها مرتجع (2/5). */
 function isSalesReturnMovement(row) {
   if (isDebitJournalRow(row)) return false;
 
   const text = movementText(row);
-  if (isPaymentOrReconciliationText(text) && !isSalesReturnText(text)) return false;
   if (isSalesReturnText(text)) return true;
+  if (isPaymentOrReconciliationText(text)) return false;
 
   const billKind = row.bill_kind ?? row.BillKind;
-  if (isReturnInvoiceKind(billKind) && isSalesReturnText(text)) return true;
+  const hasBillRef = Boolean(normalizeBillSeq(row.bill_seq ?? row.billSeq) || normalizeBillNum(row.bill_num ?? row.BillNum));
+  if (isReturnInvoiceKind(billKind) && hasBillRef && hasReturnWord(text)) return true;
 
-  const billSeq = resolveBillSeq(row);
-  if (billSeq && isSalesReturnText(text)) {
-    const invKind = lookupInvoiceKind(billSeq);
-    if (isReturnInvoiceKind(invKind)) return true;
-  }
-
-  return false;
+  const invoice = linkedInvoiceRow(row);
+  return Boolean(invoice && isReturnInvoiceKind(invoice.kind));
 }
 
 function isSalesInvoiceMovement(row) {
   return isDebitJournalRow(row) && isInvoiceMovement(row) && !isSalesReturnText(movementText(row));
+}
+
+/**
+ * حركة دائن مرتبطة بفاتورة بيع (تعديل/تخفيض/حسم على الفاتورة) — تُفتح منها الفاتورة.
+ * لا تشمل السندات والمطابقات.
+ */
+function isInvoiceAdjustmentMovement(row) {
+  if (isDebitJournalRow(row)) return false;
+  const text = movementText(row);
+  if (isPaymentOrReconciliationText(text) && !/(?:فات|مبيع)/i.test(text)) return false;
+  if (/(?:سند|تسديد|دفعة)/i.test(text)) return false;
+  const invoice = linkedInvoiceRow(row);
+  return Boolean(invoice && !isReturnInvoiceKind(invoice.kind));
 }
 
 function resolveBillSeq(row) {
@@ -271,11 +358,18 @@ function resolveBillSeq(row) {
     }
     if (direct) return direct;
     const accSeq = normalizeAccSeq(row.acc_seq ?? row.Acc ?? row.accSeq);
-    return lookupBillSeqByNum(resolveBillNum(row), accSeq, scope);
+    return lookupBillSeqByNum(resolveBillNum(row), accSeq, scope, rowKindPreference(row));
   }
   if (direct && !/^PY/i.test(direct)) return direct;
   const accSeq = normalizeAccSeq(row.acc_seq ?? row.Acc ?? row.accSeq);
-  return lookupBillSeqByNum(resolveBillNum(row), accSeq, '');
+  return lookupBillSeqByNum(resolveBillNum(row), accSeq, '', rowKindPreference(row));
+}
+
+function rowKindPreference(row) {
+  if (isDebitJournalRow(row)) return 'sale';
+  const billKind = row.bill_kind ?? row.BillKind;
+  if (isReturnInvoiceKind(billKind) || hasReturnWord(movementText(row))) return 'return';
+  return '';
 }
 
 function roundAmount(n) {
@@ -361,6 +455,7 @@ function mapInvoiceRow(row, account, totals) {
     num: row.num,
     kind: row.kind,
     kindLabel: invoiceKindLabel(row.kind),
+    isReturn: isReturnInvoiceKind(row.kind),
     date: row.inv_date,
     total: t.total,
     payment: t.payment,
@@ -423,8 +518,19 @@ function repairInvoiceLineBillNumbers(billSeq) {
   tx();
 }
 
-function loadInvoiceDetail(invoice) {
-  if (!invoice) return null;
+/** المردود قد يُخزَّن بإشارة سالبة في بعض نسخ الإداري — نعرضه بقيم موجبة. */
+function absFields(row, keys) {
+  const out = { ...row };
+  for (const key of keys) {
+    if (out[key] != null && out[key] !== '') out[key] = Math.abs(Number(out[key]) || 0);
+  }
+  return out;
+}
+
+function loadInvoiceDetail(rawInvoice) {
+  if (!rawInvoice) return null;
+  const isReturn = isReturnInvoiceKind(rawInvoice.kind);
+  const invoice = isReturn ? absFields(rawInvoice, ['total', 'payment', 'discount']) : rawInvoice;
   const seq = String(invoice.seq);
   const account = invoice.acc_seq
     ? db.prepare('SELECT seq, num, name1 FROM accounts WHERE seq = ?').get(String(invoice.acc_seq))
@@ -432,7 +538,7 @@ function loadInvoiceDetail(invoice) {
   repairInvoiceLineBillNumbers(seq);
   const rawLines = db.prepare(`
     SELECT * FROM invoice_lines WHERE bill_seq = ? ORDER BY bill_no, id
-  `).all(seq);
+  `).all(seq).map((line) => (isReturn ? absFields(line, ['quant', 'price', 'bonus', 'line_total']) : line));
   const mappedLines = filterActiveInvoiceLines(
     prepareInvoiceLinesFromDb(rawLines).map(mapInvoiceLineRow)
   );
@@ -449,26 +555,10 @@ function getInvoiceByBillSeq(billSeq, accSeq = '') {
   return loadInvoiceDetail(invoice);
 }
 
-function getInvoiceByNum(billNum, accSeq, scopePrefix = '') {
+function getInvoiceByNum(billNum, accSeq, scopePrefix = '', prefer = '') {
   const num = normalizeBillNum(billNum);
   if (!num) return null;
-  const acc = normalizeAccSeq(accSeq);
-  const yearSql = scopePrefix
-    ? `seq LIKE ?`
-    : `IFNULL(seq, '') NOT LIKE 'PY%'`;
-  const rows = [];
-  if (acc) {
-    rows.push(...(scopePrefix
-      ? db.prepare(`SELECT * FROM invoices WHERE num = ? AND acc_seq = ? AND ${yearSql}`).all(num, acc, `${scopePrefix}:%`)
-      : db.prepare(`SELECT * FROM invoices WHERE num = ? AND acc_seq = ? AND ${yearSql}`).all(num, acc)));
-  }
-  if (!rows.length) {
-    const any = scopePrefix
-      ? db.prepare(`SELECT * FROM invoices WHERE num = ? AND ${yearSql}`).all(num, `${scopePrefix}:%`)
-      : db.prepare(`SELECT * FROM invoices WHERE num = ? AND ${yearSql}`).all(num);
-    // مع حساب محدد: فقط فواتير الحساب أو فروعه — لا نفتح فاتورة زبون آخر بنفس الرقم.
-    rows.push(...(acc ? any.filter((row) => invoiceBelongsToAccount(row, acc)) : any));
-  }
+  const rows = invoiceRowsByNum(num, accSeq, scopePrefix, prefer);
   if (!rows.length) return null;
   let fallback = null;
   for (const row of rows) {
@@ -483,19 +573,20 @@ function getInvoiceByRef(ref) {
   return getInvoiceForExport(ref, 'auto');
 }
 
-function getInvoiceForExport(ref, mode = 'auto', accSeq) {
+function getInvoiceForExport(ref, mode = 'auto', accSeq, options = {}) {
   const raw = String(ref ?? '').trim();
   if (!raw) return null;
+  const prefer = options.prefer === 'return' || options.prefer === 'sale' ? options.prefer : '';
   if (mode === 'seq') return getInvoiceByBillSeq(raw, accSeq);
   // «PY2025:5000» = الرقم 5000 ضمن سنة 2025 — لا نضم أرقام السنة إلى رقم الفاتورة.
   const scope = yearScopeFromRef(raw);
   const numRef = scope ? pySeqSuffix(raw) : raw;
-  if (mode === 'num') return getInvoiceByNum(numRef, accSeq, scope);
+  if (mode === 'num') return getInvoiceByNum(numRef, accSeq, scope, prefer);
 
   if (findInvoiceRowByRef(raw, accSeq)) {
     return getInvoiceByBillSeq(raw, accSeq);
   }
-  const byNum = getInvoiceByNum(numRef, accSeq, scope);
+  const byNum = getInvoiceByNum(numRef, accSeq, scope, prefer);
   if (byNum) return byNum;
   return getInvoiceByBillSeq(raw, accSeq);
 }
@@ -576,7 +667,9 @@ module.exports = {
   isInvoiceMovement,
   isSalesInvoiceMovement,
   isSalesReturnMovement,
+  isInvoiceAdjustmentMovement,
   isSalesReturnText,
+  invoiceBelongsToAccount,
   isReturnInvoiceKind,
   resolveBillSeq,
   getInvoiceByBillSeq,

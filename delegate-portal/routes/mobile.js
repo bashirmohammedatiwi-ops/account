@@ -188,7 +188,8 @@ async function sendInvoicePdf(req, res) {
   if (!canAgentAccessInvoice(req.agent.id, ref, { by, accSeq })) {
     return res.status(403).json({ ok: false, error: 'لا تملك صلاحية هذه الفاتورة' });
   }
-  const data = getInvoiceForExport(ref, by, accSeq);
+  const prefer = String(req.query.kind || '').trim() === 'return' ? 'return' : '';
+  const data = getInvoiceForExport(ref, by, accSeq, { prefer });
   if (!data) {
     return res.status(404).json({ ok: false, error: 'الفاتورة غير موجودة — قد تحتاج مزامنة جديدة' });
   }
@@ -216,7 +217,8 @@ router.get('/invoices/:ref', authAgent, (req, res) => {
   if (!canAgentAccessInvoice(req.agent.id, ref, { by, accSeq })) {
     return res.status(403).json({ ok: false, error: 'لا تملك صلاحية هذه الفاتورة' });
   }
-  const data = getInvoiceForExport(ref, by, accSeq);
+  const prefer = String(req.query.kind || '').trim() === 'return' ? 'return' : '';
+  const data = getInvoiceForExport(ref, by, accSeq, { prefer });
   if (!data) {
     return res.status(404).json({ ok: false, error: 'الفاتورة غير موجودة — قد تحتاج مزامنة جديدة' });
   }

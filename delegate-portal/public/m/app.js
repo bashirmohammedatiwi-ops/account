@@ -55,6 +55,7 @@ function fmtNumAlways(v) {
 
 function isInvoiceLine(line) {
   if (line?.isOpening || line?.isReconciliation || !line?.hasInvoice) return false;
+  if (line?.clickable === true) return Number(line?.debit) > 0 || Number(line?.credit) > 0;
   if (line?.isReturnInvoice) return Number(line?.credit) > 0;
   return Number(line?.debit) > 0;
 }
@@ -248,6 +249,7 @@ function txTypeLabel(line) {
   if (line?.isOpening) return 'رصيد مدور';
   if (line?.isReconciliation) return 'ترصيد';
   if (line?.isReturnInvoice) return 'مردود';
+  if (line?.isInvoiceAdjustment && line?.hasInvoice) return 'تعديل فاتورة';
   if (line?.debit && line?.hasInvoice) return 'فاتورة';
   if (line?.debit) return 'مدين';
   if (line?.credit) return 'دائن';
@@ -258,6 +260,7 @@ function txTypeClass(line) {
   if (line?.isOpening) return 'type-opening';
   if (line?.isReconciliation) return 'type-recon';
   if (line?.isReturnInvoice) return 'type-return';
+  if (line?.isInvoiceAdjustment && line?.hasInvoice) return 'type-invoice';
   if (line?.debit && line?.hasInvoice) return 'type-invoice';
   if (line?.debit) return 'type-debit';
   if (line?.credit) return 'type-credit';

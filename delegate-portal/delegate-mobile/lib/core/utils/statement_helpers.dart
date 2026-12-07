@@ -8,6 +8,7 @@ String txTypeLabel(StatementLine line) {
   if (line.isOpening) return 'رصيد مدور';
   if (line.isReconciliation) return 'ترصيد';
   if (line.isReturnInvoice) return 'مردود';
+  if (line.isInvoiceAdjustment && line.hasInvoice) return 'تعديل فاتورة';
   if (line.debit > 0 && line.hasInvoice) return 'فاتورة';
   if (line.debit > 0) return 'مدين';
   if (line.credit > 0) return 'دائن';
@@ -18,6 +19,7 @@ Color txTypeColor(StatementLine line) {
   if (line.isOpening) return AppColors.accentTeal;
   if (line.isReconciliation) return AppColors.muted;
   if (line.isReturnInvoice) return const Color(0xFF9A3412);
+  if (line.isInvoiceAdjustment && line.hasInvoice) return const Color(0xFF0F766E);
   if (line.debit > 0 && line.hasInvoice) return const Color(0xFF0F766E);
   if (line.debit > 0) return const Color(0xFF9A3412);
   if (line.credit > 0) return const Color(0xFF0F766E);

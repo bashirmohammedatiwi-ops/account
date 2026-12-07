@@ -1,7 +1,7 @@
 name: edari_delegate
 description: Edari Delegate — تطبيق المندوب للآيباد والهاتف
 publish_to: 'none'
-version: 1.3.5+58
+version: 1.3.6+59
 
 environment:
   sdk: ^3.11.0

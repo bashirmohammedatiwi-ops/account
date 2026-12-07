@@ -251,6 +251,7 @@ class StatementLine {
     this.isReconciliation = false,
     this.hasInvoice = false,
     this.isReturnInvoice = false,
+    this.isInvoiceAdjustment = false,
     this.billSeq,
     this.billNum,
     this.invoiceRef,
@@ -268,6 +269,8 @@ class StatementLine {
   final bool isReconciliation;
   final bool hasInvoice;
   final bool isReturnInvoice;
+  /// حركة دائن على فاتورة بيع معدّلة في الإداري — تفتح الفاتورة.
+  final bool isInvoiceAdjustment;
   final String? billSeq;
   final String? billNum;
   final String? invoiceRef;
@@ -279,6 +282,8 @@ class StatementLine {
 
   bool get isInvoiceLine {
     if (isOpening || isReconciliation || !hasInvoice) return false;
+    // الخادم يحدد السطور القابلة للفتح (مردود، فاتورة، تعديل فاتورة).
+    if (clickable == true) return debit > 0 || credit > 0;
     if (isReturnInvoice) return credit > 0;
     return debit > 0;
   }
@@ -316,6 +321,7 @@ class StatementLine {
         isReconciliation: json['isReconciliation'] == true,
         hasInvoice: json['hasInvoice'] == true,
         isReturnInvoice: json['isReturnInvoice'] == true,
+        isInvoiceAdjustment: json['isInvoiceAdjustment'] == true,
         billSeq: json['billSeq']?.toString(),
         billNum: json['billNum']?.toString(),
         invoiceRef: json['invoiceRef']?.toString(),

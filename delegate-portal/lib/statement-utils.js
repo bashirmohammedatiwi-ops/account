@@ -399,6 +399,7 @@ function buildStatementLines(rows, options = {}) {
     isInvoiceMovement,
     isSalesInvoiceMovement,
     isSalesReturnMovement,
+    isInvoiceAdjustmentMovement,
     resolveBillSeq,
     resolveBillNum,
     journalYearScope
@@ -416,7 +417,10 @@ function buildStatementLines(rows, options = {}) {
     const isRecon = isReconciliationMovement(row);
     const isReturnInvoice = !isRecon && isSalesReturnMovement(row);
     const isSalesInvoice = !isRecon && isSalesInvoiceMovement(row);
-    const hasInvoice = !isRecon && (isSalesInvoice || isReturnInvoice);
+    // دائن مرتبط بفاتورة بيع (تعديل/تخفيض الفاتورة في الإداري) — يفتح الفاتورة المعدّلة.
+    const isInvoiceAdjustment = !isRecon && !isReturnInvoice && !isSalesInvoice
+      && isInvoiceAdjustmentMovement(row);
+    const hasInvoice = !isRecon && (isSalesInvoice || isReturnInvoice || isInvoiceAdjustment);
     const invoiceRef = billSeq || (sourceYear ? null : billNum) || null;
     const description = buildJournalDescription(row);
     const branch2 = String(row.exp2 || row.Exp2 || '').trim() || null;
@@ -434,6 +438,7 @@ function buildStatementLines(rows, options = {}) {
       invoiceRef: hasInvoice ? invoiceRef : null,
       hasInvoice,
       isReturnInvoice,
+      isInvoiceAdjustment,
       isReconciliation: isRecon,
       clickable: Boolean(!isRecon && hasInvoice && invoiceRef && (debit > 0 || credit > 0)),
       balance

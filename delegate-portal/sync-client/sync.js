@@ -520,23 +520,38 @@ function collectBillSeqs(journal) {
   return { seqs, nums };
 }
 
-async function lookupBillSeqsByNums(nums, conn = null) {
+/**
+ * رقم الفاتورة → كل تسلسلاتها. فاتورة البيع والمردود قد يحملان الرقم نفسه،
+ * فكان الاحتفاظ بتسلسل واحد لكل رقم يُسقط المردود (أو البيع) من المزامنة.
+ */
+async function lookupBillSeqsByNums(nums, conn = null, accSet = null) {
   const map = new Map();
   if (!nums.length) return map;
   for (const part of chunk(nums, 120)) {
     const list = part.join(',');
-    const rows = await query(`SELECT Seq, Num FROM File15n WHERE Num IN (${list})`, 120000, conn);
+    const rows = await query(`SELECT Seq, Num, Two FROM File15n WHERE Num IN (${list})`, 120000, conn);
     for (const row of rows) {
       const num = pickText(row, 'Num', 'num') || String(row.Num ?? '');
       const seq = edariSeqOf(pickRaw(row, 'Seq', 'seq') ?? row.Seq);
-      if (num && seq) map.set(num, seq);
+      if (!num || !seq) continue;
+      const two = edariSeqOf(pickRaw(row, 'Two', 'two') ?? row.Two);
+      if (!map.has(num)) map.set(num, []);
+      map.get(num).push({ seq, two });
     }
   }
-  return map;
+  const out = new Map();
+  for (const [num, entries] of map) {
+    const own = accSet && accSet.size ? entries.filter((e) => e.two && accSet.has(e.two)) : [];
+    out.set(num, (own.length ? own : entries).map((e) => e.seq));
+  }
+  return out;
 }
 
 async function resolveBillSeqsFromJournal(journal, conn = null) {
   const { seqs, nums } = collectBillSeqs(journal);
+  const accSet = new Set(
+    journal.map((row) => edariSeqOf(pickRaw(row, 'Acc', 'acc') ?? row.Acc ?? row.acc)).filter(Boolean)
+  );
   const resolved = new Set();
   const foundHeaders = seqs.size ? await fetchInvoices([...seqs], conn) : [];
   for (const inv of foundHeaders) {
@@ -546,10 +561,12 @@ async function resolveBillSeqsFromJournal(journal, conn = null) {
   const missingSeqs = [...seqs].filter((s) => !resolved.has(s));
   const lookupNums = [...new Set([...nums, ...missingSeqs])];
   if (lookupNums.length) {
-    const byNum = await lookupBillSeqsByNums(lookupNums, conn);
-    for (const seq of byNum.values()) {
-      const n = edariSeqOf(seq);
-      if (n) resolved.add(n);
+    const byNum = await lookupBillSeqsByNums(lookupNums, conn, accSet);
+    for (const list of byNum.values()) {
+      for (const seq of list) {
+        const n = edariSeqOf(seq);
+        if (n) resolved.add(n);
+      }
     }
   }
   return [...resolved];
